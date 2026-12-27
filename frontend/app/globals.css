@@ -256,7 +256,7 @@
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  display: inline-flex;
+  display: none;
   align-items: center;
   justify-content: center;
   color: var(--text-sub);
@@ -582,6 +582,10 @@
 }
 
 @media (max-width: 1024px) {
+  .sidebar-icon-btn {
+    display: inline-flex;
+  }
+
   .sidebar-shell {
     position: fixed;
     inset: 0 auto 0 0;

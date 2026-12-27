@@ -1233,6 +1233,15 @@ export interface ChatSearchResponse {
   offset: number;
 }
 
+export interface AccountFolder {
+  id: number;
+  name: string;
+  dynamic: boolean;
+  dynamic_rules: string[];
+  chat_count: number;
+  chats: ChatInfo[];
+}
+
 export async function listSignTasks(
   token: string,
   accountName?: string,
@@ -1331,6 +1340,13 @@ export const getAccountChats = (
 ) =>
   request<ChatInfo[]>(
     `/sign-tasks/chats/${pathSegment(accountName)}${forceRefresh ? "?force_refresh=true" : ""}`,
+    {},
+    token,
+  );
+
+export const getAccountFolders = (token: string, accountName: string) =>
+  request<AccountFolder[]>(
+    `/sign-tasks/folders/${pathSegment(accountName)}`,
     {},
     token,
   );

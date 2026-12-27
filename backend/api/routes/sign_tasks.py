@@ -88,12 +88,14 @@ class ChooseOptionByImageAction(ActionBase):
     """AI 图片识别动作"""
 
     action: int = Field(4, description="动作类型：4=AI 图片识别")
+    prompt: str | None = Field(None, description="自定义 AI 提示词")
 
 
 class ReplyByCalculationAction(ActionBase):
     """AI 计算题动作"""
 
     action: int = Field(5, description="动作类型：5=AI 计算题")
+    prompt: str | None = Field(None, description="自定义 AI 提示词")
 
 
 class ChatConfig(BaseModel):
@@ -211,6 +213,17 @@ class ChatSearchResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class FolderOut(BaseModel):
+    """Telegram 对话分组（Folder）"""
+
+    id: int
+    name: str
+    dynamic: bool = False
+    dynamic_rules: list[str] = Field(default_factory=list)
+    chat_count: int = 0
+    chats: list[ChatOut] = Field(default_factory=list)
 
 
 class RunTaskResult(BaseModel):
@@ -497,6 +510,30 @@ async def get_account_chats(
 
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"获取对话列表失败: {e!s}")
+
+
+@router.get("/folders/{account_name}", response_model=list[FolderOut])
+async def get_account_folders(
+    account_name: str,
+    current_user=Depends(get_current_user),
+):
+    """获取账号的 Telegram 普通对话 Folder 及其包含的手动对话"""
+    try:
+        return await get_sign_task_service().get_account_folders(account_name)
+    except ValueError as e:
+        detail = str(e)
+        if (
+            "登录已失效" in detail
+            or "session_string" in detail
+            or "Session 文件不存在" in detail
+        ):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"detail": detail, "code": "ACCOUNT_SESSION_INVALID"},
+            )
+        raise HTTPException(status_code=404, detail=detail)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取 Telegram 分组失败: {e!s}")
 
 
 @router.get("/chats/{account_name}/search", response_model=ChatSearchResponse)

@@ -39,6 +39,7 @@ from pyrogram.dispatcher import Dispatcher
 from pyrogram.storage import SQLiteStorage
 from pyrogram.types import (
     Chat,
+    InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     Object,
@@ -71,6 +72,7 @@ from tg_signer.config import (
 from ._kurigram import SafeGetForumTopics
 from .ai_tools import AITools, OpenAIConfigManager
 from .notification.server_chan import sc_send
+from .sign_record_store import SignRecordStore
 from .utils import UserInput, print_to_user
 
 # Monkeypatch sqlite3.connect to increase default timeout
@@ -503,6 +505,82 @@ Dispatcher.__init__ = _patched_dispatcher_init
 logger = logging.getLogger("tg-flowpulse")
 
 DICE_EMOJIS = ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰")
+_PROXY_DEFAULT_PORTS = {"socks4": 1080, "socks5": 1080, "http": 8080}
+
+
+class ChatFolderError(RuntimeError):
+    """Raised when an explicit Telegram chat folder cannot be used."""
+
+
+class FolderNotFound(ChatFolderError):
+    """指定的 Telegram Folder 不存在。"""
+
+
+def _folder_dynamic_rules(folder) -> list[str]:
+    return [
+        label
+        for enabled, label in (
+            (getattr(folder, "include_contacts", False), "联系人"),
+            (getattr(folder, "include_non_contacts", False), "非联系人"),
+            (getattr(folder, "include_bots", False), "机器人"),
+            (getattr(folder, "include_groups", False), "群组"),
+            (getattr(folder, "include_channels", False), "频道"),
+        )
+        if enabled
+    ]
+
+
+def _explicit_folder_chats(folder) -> list[Chat]:
+    dynamic_rules = _folder_dynamic_rules(folder)
+    if dynamic_rules:
+        rules = "、".join(dynamic_rules)
+        name = getattr(folder, "name", None) or getattr(folder, "title", None) or str(getattr(folder, "id", ""))
+        raise ChatFolderError(
+            f"Folder「{name}」包含动态规则（{rules}），当前仅支持手动添加对话的普通 Folder。"
+        )
+    seen_ids: set[int] = set()
+    chats: list[Chat] = []
+    for chat in (
+        *(getattr(folder, "pinned_chats", None) or []),
+        *(getattr(folder, "included_chats", None) or []),
+    ):
+        chat_id = getattr(chat, "id", None)
+        if chat_id is None or chat_id in seen_ids:
+            continue
+        seen_ids.add(chat_id)
+        chats.append(chat)
+    return chats
+
+
+def _select_chat_folder(folders: list, selector: str):
+    selector_text = str(selector or "").strip()
+    try:
+        folder_id = int(selector_text)
+    except ValueError:
+        folder_id = None
+    if folder_id is not None:
+        for folder in folders:
+            if getattr(folder, "id", None) == folder_id:
+                return folder
+    matches = [
+        folder
+        for folder in folders
+        if (getattr(folder, "name", None) or getattr(folder, "title", None)) == selector_text
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        ids = "、".join(str(getattr(folder, "id", "")) for folder in matches)
+        raise ChatFolderError(
+            f"存在多个名为「{selector_text}」的 Folder，请改用 ID（{ids}）。"
+        )
+    available = "、".join(
+        f"{getattr(folder, 'id', '')}:{getattr(folder, 'name', None) or getattr(folder, 'title', None) or ''}"
+        for folder in folders
+    )
+    raise FolderNotFound(
+        f"未找到 Folder「{selector_text}」。可用 Folder（ID:名称）：{available or '无'}"
+    )
 
 Session.START_TIMEOUT = 5  # 原始超时时间为2秒，但一些代理访问会超时，所以这里调大一点
 
@@ -661,10 +739,45 @@ def chat_has_forum_topics(chat: Chat) -> bool:
     )
 
 
+def _get_message_text(message: Message) -> str:
+    return getattr(message, "text", None) or getattr(message, "caption", None) or ""
+
+
+def _normalize_option_text(text: str) -> str:
+    return "".join((text or "").split())
+
+
+def _strip_surrounding_quotes(text: str) -> str:
+    value = (text or "").strip()
+    for opening, closing in (
+        ('"', '"'),
+        ("'", "'"),
+        ("“", "”"),
+        ("‘", "’"),
+        ("\x60", "\x60"),
+    ):
+        if len(value) >= 2 and value.startswith(opening) and value.endswith(closing):
+            return value[1:-1].strip()
+    return value
+
+
+def _get_inline_keyboard_buttons(message: Message) -> list[InlineKeyboardButton]:
+    reply_markup = getattr(message, "reply_markup", None)
+    if not isinstance(reply_markup, InlineKeyboardMarkup):
+        return []
+    return [
+        button
+        for row in reply_markup.inline_keyboard
+        for button in row
+        if getattr(button, "text", None)
+    ]
+
+
 def readable_topic(topic) -> str:
     none_or_dash = lambda x: x or "-"  # noqa: E731
+    topic_name = getattr(topic, "name", None) or getattr(topic, "title", None)
     return (
-        f"message_thread_id: {topic.id}, title: {none_or_dash(topic.title)}, "
+        f"message_thread_id: {topic.id}, title: {none_or_dash(topic_name)}, "
         f"closed: {bool(getattr(topic, 'is_closed', False))}, "
         f"pinned: {bool(getattr(topic, 'is_pinned', False))}"
     )
@@ -691,6 +804,7 @@ _API_MAX_FLOODWAIT_RETRIES = 2
 class Client(SafeGetForumTopics, BaseClient):
     def __init__(self, name: str, *args, **kwargs):
         key = kwargs.pop("key", None)
+        kwargs.pop("loop", None)
         self._tg_signpulse_no_updates = kwargs.get("no_updates")
         # 跳过启动时的历史差量回放。监听另有短轮询，签到任务也不依赖积压更新。
         if "skip_updates" not in kwargs:
@@ -807,9 +921,10 @@ class Client(SafeGetForumTopics, BaseClient):
     async def log_out(
         self,
     ):
-        await super().log_out()
+        result = await super().log_out()
         if self.session_string_file.is_file():
             os.remove(self.session_string_file)
+        return result
 
 
 def _is_client_already_stopped_error(exc: BaseException) -> bool:
@@ -866,7 +981,7 @@ def get_proxy(proxy: str = None):
         return {
             "scheme": r.scheme,
             "hostname": r.hostname,
-            "port": r.port,
+            "port": r.port or _PROXY_DEFAULT_PORTS.get((r.scheme or "").lower()),
             "username": r.username,
             "password": r.password,
         }
@@ -1047,6 +1162,17 @@ def _slowmode_wait_seconds(exc: BaseException) -> Optional[float]:
         return None
 
 
+def get_event_loop() -> asyncio.AbstractEventLoop:
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = None
+    if loop is None or loop.is_closed():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop
+
+
 class BaseUserWorker(Generic[ConfigT]):
     _workdir = "."
     _tasks_dir = "tasks"
@@ -1073,13 +1199,13 @@ class BaseUserWorker(Generic[ConfigT]):
         self._proxy = proxy
         if workdir:
             self._workdir = pathlib.Path(workdir)
+        self.loop = loop if loop is not None else get_event_loop()
         client_kwargs = {
             "workdir": self._session_dir,
             "session_string": session_string,
             "in_memory": in_memory,
             "api_id": api_id,
             "api_hash": api_hash,
-            "loop": loop,
         }
         if no_updates is not None:
             client_kwargs["no_updates"] = no_updates
@@ -1089,7 +1215,6 @@ class BaseUserWorker(Generic[ConfigT]):
             proxy,
             **client_kwargs,
         )
-        self.loop = self.app.loop
         self.user: Optional[User] = None
         self._config = None
         self.context = self.ensure_ctx()
@@ -1238,7 +1363,32 @@ class BaseUserWorker(Generic[ConfigT]):
         ) as fp:
             fp.write(str(user))
 
-    async def login(self, num_of_dialogs=20, print_chat=True):
+    async def list_folders(self):
+        self.log("开始获取对话 Folder...")
+        async with self.app:
+            folders = await self._call_telegram_api(
+                "messages.GetDialogFilters", self.app.get_folders
+            )
+            if not folders:
+                print_to_user("未找到普通 Folder。")
+                return []
+            for folder in folders:
+                dynamic_rules = _folder_dynamic_rules(folder)
+                name = getattr(folder, "name", None) or getattr(folder, "title", None) or str(folder.id)
+                if dynamic_rules:
+                    detail = f"动态规则: {'、'.join(dynamic_rules)}"
+                else:
+                    detail = f"手动对话数: {len(_explicit_folder_chats(folder))}"
+                print_to_user(f"id: {folder.id}, name: {name}, {detail}")
+            return folders
+
+    async def login(
+        self,
+        num_of_dialogs=20,
+        print_chat=True,
+        folder: Optional[str] = None,
+        allow_missing_folder: bool = False,
+    ):
         self.log("开始登录...")
         app = self.app
         key = app.key
@@ -1249,7 +1399,7 @@ class BaseUserWorker(Generic[ConfigT]):
 
         async with lock:
             me = _LOGIN_USERS.get(key)
-            if me is not None:
+            if me is not None and folder is None:
                 self.log("检测到同账号已完成登录初始化，复用已有会话信息")
                 self.set_me(me)
                 return
@@ -1259,7 +1409,9 @@ class BaseUserWorker(Generic[ConfigT]):
                 chats = []
                 latest_chats = []
                 cache_file = self.get_user_dir(me).joinpath("latest_chats.json")
-                skip_dialog_refresh = (not print_chat) and cache_file.is_file()
+                skip_dialog_refresh = (
+                    folder is None and (not print_chat) and cache_file.is_file()
+                )
                 if skip_dialog_refresh:
                     self.log("跳过会话列表刷新，复用已有缓存")
 
@@ -1308,7 +1460,38 @@ class BaseUserWorker(Generic[ConfigT]):
                     return latest_chats
 
                 if not skip_dialog_refresh:
-                    await self._call_telegram_api("messages.GetDialogs", load_latest_chats)
+                    if folder is not None:
+                        try:
+                            folders = await self._call_telegram_api(
+                                "messages.GetDialogFilters", app.get_folders
+                            )
+                            selected_folder = _select_chat_folder(folders, folder)
+                            for chat in _explicit_folder_chats(selected_folder):
+                                chat_id = getattr(chat, "id", None)
+                                if chat_id is None:
+                                    continue
+                                chats.append(chat)
+                                latest_chats.append(
+                                    {
+                                        "id": chat_id,
+                                        "title": getattr(chat, "title", None),
+                                        "type": getattr(chat, "type", None),
+                                        "username": getattr(chat, "username", None),
+                                        "first_name": getattr(chat, "first_name", None),
+                                        "last_name": getattr(chat, "last_name", None),
+                                    }
+                                )
+                        except FolderNotFound:
+                            if not allow_missing_folder:
+                                raise
+                            self.log(
+                                f"Folder「{folder}」不存在，已跳过发现并按配置的 chat_id 执行，请重新选择 Folder。",
+                                level="WARNING",
+                            )
+                    else:
+                        await self._call_telegram_api(
+                            "messages.GetDialogs", load_latest_chats
+                        )
 
                 if print_chat and not skip_dialog_refresh:
                     for chat in chats:
@@ -1365,6 +1548,7 @@ class BaseUserWorker(Generic[ConfigT]):
             _LOGIN_USERS.pop(self.app.key, None)
             self.user = None
             return None
+        await self.app.initialize()
         result = await self.app.log_out()
         _LOGIN_USERS.pop(self.app.key, None)
         self.user = None
@@ -1867,15 +2051,36 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
     def _time_to_crontab(sign_at: dt_time) -> str:
         return f"{sign_at.minute} {sign_at.hour} * * *"
 
+    @property
+    def sign_record_store(self) -> SignRecordStore:
+        return SignRecordStore(self.workdir)
+
     def load_sign_record(self):
-        sign_record = {}
-        if not self.sign_record_file.is_file():
-            with open(self.sign_record_file, "w", encoding="utf-8") as fp:
-                json.dump(sign_record, fp)
-        else:
-            with open(self.sign_record_file, "r", encoding="utf-8") as fp:
-                sign_record = json.load(fp)
-        return sign_record
+        user_id = str(self.user.id)
+        store = self.sign_record_store
+        legacy_file = self.task_dir / user_id / "sign_record.json"
+        if not store.has_records(self.task_name, user_id) and legacy_file.is_file():
+            store.import_json_file(
+                self.task_name,
+                user_id,
+                legacy_file,
+                account=self._account,
+                source="json_migrated",
+            )
+        return store.load_records(self.task_name, user_id)
+
+    def persist_sign_record(
+        self, sign_record: dict[str, str], sign_date: str, signed_at: str
+    ) -> None:
+        sign_record[sign_date] = signed_at
+        self.sign_record_store.upsert_record(
+            self.task_name,
+            str(self.user.id),
+            sign_date,
+            signed_at,
+            account=self._account,
+            source="runtime",
+        )
 
     def _remember_permanent_chat_failure(self, chat_id, exc: BaseException) -> None:
         if not _is_permanent_chat_error(exc):
@@ -2068,18 +2273,32 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         ) from last_error
 
     async def run(
-        self, num_of_dialogs=20, only_once: bool = False, force_rerun: bool = False
+        self,
+        num_of_dialogs=20,
+        only_once: bool = False,
+        force_rerun: bool = False,
+        folder: Optional[str] = None,
     ):
         if self.app.in_memory or self.app.session_string:
             return await self.in_memory_run(
-                num_of_dialogs, only_once=only_once, force_rerun=force_rerun
+                num_of_dialogs,
+                only_once=only_once,
+                force_rerun=force_rerun,
+                folder=folder,
             )
         return await self.normal_run(
-            num_of_dialogs, only_once=only_once, force_rerun=force_rerun
+            num_of_dialogs,
+            only_once=only_once,
+            force_rerun=force_rerun,
+            folder=folder,
         )
 
     async def in_memory_run(
-        self, num_of_dialogs=20, only_once: bool = False, force_rerun: bool = False
+        self,
+        num_of_dialogs=20,
+        only_once: bool = False,
+        force_rerun: bool = False,
+        folder: Optional[str] = None,
     ):
         started_here = False
         if not getattr(self.app, "is_connected", False):
@@ -2087,19 +2306,28 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             started_here = True
         try:
             await self.normal_run(
-                num_of_dialogs, only_once=only_once, force_rerun=force_rerun
+                num_of_dialogs,
+                only_once=only_once,
+                force_rerun=force_rerun,
+                folder=folder,
             )
         finally:
             if started_here:
                 await _stop_client_safely(self.app)
 
     async def normal_run(
-        self, num_of_dialogs=20, only_once: bool = False, force_rerun: bool = False
+        self,
+        num_of_dialogs=20,
+        only_once: bool = False,
+        force_rerun: bool = False,
+        folder: Optional[str] = None,
     ):
-        if self.user is None:
+        if self.user is None or folder is not None:
             await self.login(
                 num_of_dialogs,
                 print_chat=bool(getattr(self, "print_login_chats", True)),
+                folder=folder,
+                allow_missing_folder=True,
             )
 
         async with self.app:
@@ -2156,9 +2384,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 self.log(
                     f"目标会话执行汇总: 成功 {success_count} 个，失败 {failure_count} 个"
                 )
-                sign_record[str(now.date())] = now.isoformat()
-                with open(self.sign_record_file, "w", encoding="utf-8") as fp:
-                    json.dump(sign_record, fp)
+                self.persist_sign_record(sign_record, str(now.date()), now.isoformat())
                 return {
                     "success_count": success_count,
                     "failure_count": failure_count,
@@ -2235,8 +2461,10 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 if update_chats_registered:
                     unregister_client_update_chats(self.app, chat_ids)
 
-    async def run_once(self, num_of_dialogs):
-        return await self.run(num_of_dialogs, only_once=True, force_rerun=True)
+    async def run_once(self, num_of_dialogs, folder: Optional[str] = None):
+        return await self.run(
+            num_of_dialogs, only_once=True, force_rerun=True, folder=folder
+        )
 
     async def send_text(
         self, chat_id: int, text: str, delete_after: int = None, **kwargs
@@ -2726,19 +2954,59 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         )
         return clicked
 
+    def _match_inline_button_by_answer(
+        self, option_to_btn: dict[str, InlineKeyboardButton], answer: str
+    ) -> Optional[InlineKeyboardButton]:
+        normalized_answer = _normalize_option_text(answer)
+        target_btn = option_to_btn.get(normalized_answer)
+        if not target_btn:
+            stripped = _normalize_option_text(_strip_surrounding_quotes(answer))
+            if stripped != normalized_answer:
+                target_btn = option_to_btn.get(stripped)
+        return target_btn
+
     async def _reply_by_calculation_problem(
         self, action: ReplyByCalculationProblemAction, message
     ):
-        if message.text:
+        text = _get_message_text(message).strip()
+        if text:
             self.log("检测到文本回复，尝试调用大模型进行计算题回答")
-            self.log(f"问题: \n{message.text}")
-            answer = await self.get_ai_tools().calculate_problem(message.text)
+            self.log(f"问题: \n{text}")
+            option_to_btn = {}
+            buttons = _get_inline_keyboard_buttons(message)
+            if buttons:
+                option_to_btn = {
+                    _normalize_option_text(btn.text): btn for btn in buttons
+                }
+            query = text
+            if option_to_btn:
+                options = [btn.text for btn in option_to_btn.values()]
+                query = (
+                    f"{text}\n\n"
+                    f"可选答案：{json.dumps(options, ensure_ascii=False)}\n"
+                    "请只从可选答案中选择最匹配的一项，并原样回复该选项文本。"
+                )
+            answer = await self.get_ai_tools().calculate_problem(query, sys_prompt=getattr(action, 'prompt', None))
             answer = (answer or "").strip()
             self.log(f"回答为: {answer}")
             if not answer:
                 self.log("AI 未返回有效答案", level="WARNING")
                 return False
-            await self.send_message(message.chat.id, answer)
+            if option_to_btn:
+                target_btn = self._match_inline_button_by_answer(option_to_btn, answer)
+                if not target_btn:
+                    self.log("未找到匹配的按钮", level="WARNING")
+                    return False
+                if not target_btn.callback_data:
+                    self.log("匹配的按钮没有 callback_data，无法点击", level="WARNING")
+                    return False
+                self.log(f"点击按钮: {target_btn.text}")
+                return await self._click_inline_button(message, target_btn)
+            kwargs = {}
+            msg_thread_id = getattr(message, "message_thread_id", None)
+            if msg_thread_id is not None:
+                kwargs["message_thread_id"] = msg_thread_id
+            await self.send_message(message.chat.id, answer, **kwargs)
             return True
         return False
 
@@ -2753,7 +3021,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         )
         image_buffer.seek(0)
         image_bytes = image_buffer.read()
-        text = await self.get_ai_tools().extract_text_by_image(image_bytes)
+        text = await self.get_ai_tools().extract_text_by_image(image_bytes, sys_prompt=getattr(action, 'prompt', None))
         text = (text or "").strip()
         if not text:
             self.log("AI 未识别到可发送文本", level="WARNING")
@@ -2765,16 +3033,35 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
     async def _click_button_by_calculation_problem(
         self, action: ClickButtonByCalculationProblemAction, message
     ):
-        if not message.text:
+        text = _get_message_text(message).strip()
+        if not text:
             return False
         self.log("检测到计算题，尝试计算并点击按钮")
-        answer = await self.get_ai_tools().calculate_problem(message.text)
+        buttons = _get_inline_keyboard_buttons(message)
+        option_to_btn = {
+            _normalize_option_text(btn.text): btn for btn in buttons
+        }
+        query = text
+        if option_to_btn:
+            options = [btn.text for btn in option_to_btn.values()]
+            query = (
+                f"{text}\n\n"
+                f"可选答案：{json.dumps(options, ensure_ascii=False)}\n"
+                "请只从可选答案中选择最匹配的一项，并原样回复该选项文本。"
+            )
+        answer = await self.get_ai_tools().calculate_problem(query, sys_prompt=getattr(action, 'prompt', None))
         answer = (answer or "").strip()
         if not answer:
             self.log("AI 未返回可用于点击的答案", level="WARNING")
             return False
         self.log(f"计算答案: {answer}")
-        proxy_action = ClickKeyboardByTextAction(text=answer)
+        if option_to_btn:
+            target_btn = self._match_inline_button_by_answer(option_to_btn, answer)
+            if target_btn and target_btn.callback_data:
+                self.log(f"点击按钮: {target_btn.text}")
+                return await self._click_inline_button(message, target_btn)
+        cleaned_answer = _strip_surrounding_quotes(answer) or answer
+        proxy_action = ClickKeyboardByTextAction(text=cleaned_answer)
         return await self._click_keyboard_by_text(proxy_action, message)
 
     def _find_previous_photo_message(
@@ -2834,6 +3121,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     image_bytes,
                     question_text,
                     list(enumerate(options, start=1)),
+                    sys_prompt=getattr(action, "prompt", None),
                 )
                 if not result_indexes:
                     self.log("AI 未返回可点击选项", level="WARNING")
@@ -3295,8 +3583,21 @@ class UserMonitor(BaseUserWorker[MonitorConfig]):
             send_text_search_regex = (
                 input_("从消息中提取发送文本的正则表达式（不需要则直接回车）: ") or None
             )
+        send_text_template = None
+        if send_text_search_regex:
+            send_text_template = (
+                input_(
+                    "发送文本模板（可用{extracted}/{group1}/命名分组；不需要则直接回车）: "
+                )
+                or None
+            )
 
-        if default_send_text or ai_reply or send_text_search_regex:
+        if (
+            default_send_text
+            or ai_reply
+            or send_text_search_regex
+            or send_text_template
+        ):
             delete_after = (
                 input_(
                     "发送消息后等待N秒进行删除（'0'表示立即删除, 不需要删除直接回车）， N: "
@@ -3361,6 +3662,7 @@ class UserMonitor(BaseUserWorker[MonitorConfig]):
                 "ai_reply": ai_reply,
                 "ai_prompt": ai_prompt,
                 "send_text_search_regex": send_text_search_regex,
+                "send_text_template": send_text_template,
                 "delete_after": delete_after,
                 "forward_to_chat_id": forward_to_chat_id,
                 "push_via_server_chan": push_via_server_chan,
@@ -3482,9 +3784,14 @@ class UserMonitor(BaseUserWorker[MonitorConfig]):
             )
         return send_text
 
-    async def run(self, num_of_dialogs=20):
-        if self.user is None:
-            await self.login(num_of_dialogs, print_chat=True)
+    async def run(self, num_of_dialogs=20, folder: Optional[str] = None):
+        if self.user is None or folder is not None:
+            await self.login(
+                num_of_dialogs,
+                print_chat=True,
+                folder=folder,
+                allow_missing_folder=True,
+            )
 
         cfg = self.load_config(self.cfg_cls)
         if cfg.requires_ai:

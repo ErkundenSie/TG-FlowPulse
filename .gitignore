@@ -135,3 +135,19 @@ frontend/out/
 frontend/tsconfig.tsbuildinfo
 frontend/.env.local
 
+# Extended env, database, log, session & runtime ignore rules
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.log.*
+*.session-wal
+*.session-shm
+*.tmp
+.monitor/
+sessions/
+.pytest_cache/
+Thumbs.db

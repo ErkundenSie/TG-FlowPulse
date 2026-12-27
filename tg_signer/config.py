@@ -19,6 +19,11 @@ from pyrogram.types import Chat, Message
 ChatId: TypeAlias = Annotated[int | str, Field(union_mode="left_to_right")]
 
 
+class SafeFormatDict(dict):
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
 def get_display_width(text: str) -> int:
     """计算文本在终端中的显示宽度（考虑中文字符占2个字符位）"""
     width = 0
@@ -238,23 +243,28 @@ class ChooseOptionByImageAction(SignAction):
     action: Literal[SupportAction.CHOOSE_OPTION_BY_IMAGE] = (
         SupportAction.CHOOSE_OPTION_BY_IMAGE
     )
+    prompt: str | None = Field(default=None, repr=False)
 
 
 class ReplyByCalculationProblemAction(SignAction):
     action: Literal[SupportAction.REPLY_BY_CALCULATION_PROBLEM] = (
         SupportAction.REPLY_BY_CALCULATION_PROBLEM
     )
+    prompt: str | None = Field(default=None, repr=False)
+
 
 class ReplyByImageRecognitionAction(SignAction):
     action: Literal[SupportAction.REPLY_BY_IMAGE_RECOGNITION] = (
         SupportAction.REPLY_BY_IMAGE_RECOGNITION
     )
+    prompt: str | None = Field(default=None, repr=False)
 
 
 class ClickButtonByCalculationProblemAction(SignAction):
     action: Literal[SupportAction.CLICK_BUTTON_BY_CALCULATION_PROBLEM] = (
         SupportAction.CLICK_BUTTON_BY_CALCULATION_PROBLEM
     )
+    prompt: str | None = Field(default=None, repr=False)
 
 
 class KeywordNotifyAction(SignAction):
@@ -446,6 +456,7 @@ class MatchConfig(BaseJSONConfig):
     ai_reply: bool = False  # 是否使用AI回复
     ai_prompt: str | None = None
     send_text_search_regex: str | None = None  # 用正则表达式从消息中提取发送内容
+    send_text_template: str | None = None  # 自动回复模板（支持 {extracted}/{group1}/{match}/{message_text}/命名分组）
     delete_after: int | None = None
     ignore_case: bool = True  # 忽略大小写
     forward_to_chat_id: ChatId | None = (
@@ -526,18 +537,42 @@ class MatchConfig(BaseJSONConfig):
             self.match_user(message) and self.match_text(message.text)
         )
 
+    def _render_send_text_template(
+        self, text: str, match: re.Match[str] | None
+    ) -> str:
+        mapping: dict[str, Any] = SafeFormatDict(
+            {
+                "message_text": text,
+                "text": text,
+            }
+        )
+        if match:
+            mapping["match"] = match.group(0)
+            mapping["group0"] = match.group(0)
+            for index, value in enumerate(match.groups(), start=1):
+                mapping[f"group{index}"] = value or ""
+            mapping.update(
+                {key: value or "" for key, value in match.groupdict().items()}
+            )
+            mapping["extracted"] = mapping.get("group1", "")
+        return (self.send_text_template or "").format_map(mapping)
+
     def get_send_text(self, text: str) -> str | None:
         send_text = self.default_send_text
         if self.send_text_search_regex:
             m = re.search(self.send_text_search_regex, text)
             if not m:
                 return send_text
+            if self.send_text_template:
+                return self._render_send_text_template(text, m)
             try:
                 send_text = m.group(1)
             except IndexError as e:
                 raise ValueError(
                     f"{self}: 消息文本: 「{text}」匹配成功但未能捕获关键词, 请检查正则表达式"
                 ) from e
+        elif self.send_text_template:
+            send_text = self._render_send_text_template(text, None)
         return send_text
 
     @property

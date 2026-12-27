@@ -88,3 +88,15 @@ docker/*
 !docker/entrypoint.sh
 docker-compose*.yml
 Dockerfile.*
+
+# Extended data, db & session ignore rules
+*.sqlite
+*.sqlite*
+*.db
+*.log.*
+*.session_string
+*.session-wal
+*.session-shm
+*.bak
+*.tmp
+.monitor/

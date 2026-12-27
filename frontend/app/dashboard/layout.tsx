@@ -215,7 +215,7 @@ function DashboardSidebar({
         </Link>
         <button
           type="button"
-          className="sidebar-icon-btn lg:hidden"
+          className="sidebar-icon-btn"
           onClick={() => setMobileOpen(false)}
           aria-label={language === "zh" ? "关闭" : "Close"}
         >

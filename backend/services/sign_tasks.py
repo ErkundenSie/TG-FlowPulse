@@ -1726,6 +1726,148 @@ class SignTaskService:
             # client 上下文管理器会自动处理 disconnect/stop，这里只需要处理业务异常
             raise e
 
+    async def get_account_folders(self, account_name: str) -> List[Dict[str, Any]]:
+        """获取账号的 Telegram 普通对话 Folder 列表（含手动添加的对话）"""
+        from pyrogram.enums import ChatType
+        from backend.core.config import get_settings
+        from backend.services.config import get_config_service
+        from tg_signer.core import _explicit_folder_chats, _folder_dynamic_rules
+
+        account_name = self._validate_account_name(account_name)
+        settings = get_settings()
+        session_dir = settings.resolve_session_dir()
+        session_mode = get_session_mode()
+        session_string = None
+        fallback_session_string = None
+        used_fallback_session = False
+        session_file = ensure_child_path(session_dir, f"{account_name}.session")
+
+        if session_mode == "string":
+            session_string = get_account_session_string(
+                account_name
+            ) or load_session_string_file(session_dir, account_name)
+            if not session_string:
+                raise ValueError(f"账号 {account_name} 登录已失效，请重新登录")
+        else:
+            fallback_session_string = get_account_session_string(
+                account_name
+            ) or load_session_string_file(session_dir, account_name)
+            if not session_file.exists():
+                if fallback_session_string:
+                    session_string = fallback_session_string
+                    used_fallback_session = True
+                else:
+                    raise ValueError(f"账号 {account_name} 登录已失效，请重新登录")
+
+        config_service = get_config_service()
+        tg_config = config_service.get_telegram_config()
+        api_id = os.getenv("TG_API_ID") or tg_config.get("api_id")
+        api_hash = os.getenv("TG_API_HASH") or tg_config.get("api_hash")
+        try:
+            api_id = int(api_id) if api_id is not None else None
+        except (TypeError, ValueError):
+            api_id = None
+        if isinstance(api_hash, str):
+            api_hash = api_hash.strip()
+        if not api_id or not api_hash:
+            raise ValueError("未配置 Telegram API ID 或 API Hash")
+
+        proxy_dict = None
+        proxy_value = self._get_effective_proxy(account_name)
+        if proxy_value:
+            proxy_dict = build_proxy_dict(proxy_value)
+        client_kwargs = {
+            "name": account_name,
+            "workdir": session_dir,
+            "api_id": api_id,
+            "api_hash": api_hash,
+            "session_string": session_string,
+            "in_memory": session_mode == "string",
+            "proxy": proxy_dict,
+            "no_updates": True,
+        }
+        client = get_client(**client_kwargs)
+
+        if account_name not in self._account_locks:
+            self._account_locks[account_name] = get_account_lock(account_name)
+        account_lock = self._account_locks[account_name]
+
+        async def _fetch_folders(active_client) -> List[Dict[str, Any]]:
+            result_folders: List[Dict[str, Any]] = []
+            async with account_lock:
+                async with get_global_semaphore():
+                    async with active_client:
+                        await active_client.get_me()
+                        raw_folders = await active_client.get_folders()
+                        for folder in raw_folders or []:
+                            rules = _folder_dynamic_rules(folder)
+                            folder_name = (
+                                getattr(folder, "name", None)
+                                or getattr(folder, "title", None)
+                                or str(folder.id)
+                            )
+                            chat_items: List[Dict[str, Any]] = []
+                            if not rules:
+                                for chat in _explicit_folder_chats(folder):
+                                    chat_id = getattr(chat, "id", None)
+                                    if chat_id is None:
+                                        continue
+                                    chat_type = getattr(chat, "type", None)
+                                    type_name = (
+                                        chat_type.name.lower()
+                                        if hasattr(chat_type, "name")
+                                        else str(chat_type or "unknown").lower()
+                                    )
+                                    title = (
+                                        getattr(chat, "title", None)
+                                        or getattr(chat, "first_name", None)
+                                        or getattr(chat, "username", None)
+                                        or str(chat_id)
+                                    )
+                                    if chat_type == ChatType.BOT:
+                                        title = f"🤖 {title}"
+                                    chat_items.append(
+                                        {
+                                            "id": chat_id,
+                                            "title": title,
+                                            "username": getattr(chat, "username", None),
+                                            "type": type_name,
+                                            "first_name": getattr(chat, "first_name", None),
+                                        }
+                                    )
+                            result_folders.append(
+                                {
+                                    "id": int(folder.id),
+                                    "name": str(folder_name),
+                                    "dynamic": bool(rules),
+                                    "dynamic_rules": rules,
+                                    "chat_count": len(chat_items),
+                                    "chats": chat_items,
+                                }
+                            )
+            return result_folders
+
+        try:
+            return await _fetch_folders(client)
+        except Exception as e:
+            if self._is_invalid_session_error(e):
+                if fallback_session_string and not used_fallback_session:
+                    try:
+                        from tg_signer.core import close_client_by_name
+
+                        await close_client_by_name(account_name, workdir=session_dir)
+                    except Exception:
+                        pass
+                    retry_kwargs = dict(client_kwargs)
+                    retry_kwargs["session_string"] = fallback_session_string
+                    retry_kwargs["in_memory"] = True
+                    retry_kwargs["no_updates"] = True
+                    client = get_client(**retry_kwargs)
+                    return await _fetch_folders(client)
+                await self._cleanup_invalid_session(account_name)
+                raise ValueError(f"账号 {account_name} 登录已失效，请重新登录")
+            raise
+
     async def run_task(self, account_name: str, task_name: str) -> Dict[str, Any]:
         """
         运行签到任务 (兼容接口，内部调用 run_task_with_logs)

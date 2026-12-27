@@ -1063,6 +1063,33 @@ class KeywordMonitorService:
             return False
         return True
 
+    @staticmethod
+    def _extract_regex_variables(action: Dict[str, Any], text: str) -> Dict[str, str]:
+        if (action.get("match_mode") or "contains").strip() != "regex":
+            return {}
+        keywords = _parse_keywords(action.get("keywords"), split_commas=False)
+        ignore_case = bool(action.get("ignore_case", True))
+        flags = re.IGNORECASE if ignore_case else 0
+        for pattern in keywords:
+            try:
+                match = re.search(pattern, text, flags=flags)
+            except re.error:
+                continue
+            if not match:
+                continue
+            extra: Dict[str, str] = {
+                "match": match.group(0),
+                "group0": match.group(0),
+            }
+            for idx, value in enumerate(match.groups(), start=1):
+                extra[f"group{idx}"] = str(value or "")
+            for key, value in match.groupdict().items():
+                if key:
+                    extra[str(key)] = str(value or "")
+            extra["extracted"] = extra.get("group1", _regex_keyword_value(match))
+            return extra
+        return {}
+
     def _build_variables(
         self,
         *,
@@ -1076,9 +1103,11 @@ class KeywordMonitorService:
         url: str,
     ) -> Dict[str, str]:
         from_user = getattr(message, "from_user", None)
-        return {
+        variables: Dict[str, str] = {
             "keyword": matched,
+            "extracted": matched,
             "message": text,
+            "message_text": text,
             "text": text,
             "sender": sender,
             "sender_id": str(getattr(from_user, "id", "") or ""),
@@ -1090,6 +1119,8 @@ class KeywordMonitorService:
             "task_name": rule.task_name,
             "account_name": account_name,
         }
+        variables.update(self._extract_regex_variables(rule.action, text))
+        return variables
 
     def _continue_actions(self, action: Dict[str, Any]) -> list[Dict[str, Any]]:
         actions = action.get("continue_actions")
@@ -1434,7 +1465,7 @@ class KeywordMonitorService:
 
         if action_id == 5:
             query = (message.text or message.caption or "").strip()
-            answer = (await ai_tools.calculate_problem(query) or "").strip()
+            answer = (await ai_tools.calculate_problem(query, sys_prompt=action.get("prompt")) or "").strip()
             if not answer:
                 return False
             await client.send_message(target_chat_id, answer, **kwargs)
@@ -1442,7 +1473,7 @@ class KeywordMonitorService:
 
         if action_id == 6:
             image_bytes = await self._download_photo_bytes(client, message)
-            answer = (await ai_tools.extract_text_by_image(image_bytes) or "").strip()
+            answer = (await ai_tools.extract_text_by_image(image_bytes, sys_prompt=action.get("prompt")) or "").strip()
             if not answer:
                 return False
             await client.send_message(target_chat_id, answer, **kwargs)
@@ -1450,7 +1481,11 @@ class KeywordMonitorService:
 
         if action_id == 7:
             query = (message.text or message.caption or "").strip()
-            answer = (await ai_tools.calculate_problem(query) or "").strip()
+            answer = (await ai_tools.calculate_problem(query, sys_prompt=action.get("prompt")) or "").strip()
+            for opening, closing in (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("\x60", "\x60")):
+                if len(answer) >= 2 and answer.startswith(opening) and answer.endswith(closing):
+                    answer = answer[1:-1].strip()
+                    break
             if not answer:
                 return False
             proxy_action = {"action": 3, "text": answer}
@@ -1479,6 +1514,7 @@ class KeywordMonitorService:
                 image_bytes,
                 question_text,
                 list(enumerate(options, start=1)),
+                sys_prompt=action.get("prompt"),
             )
             clicked = 0
             for result_index in result_indexes:

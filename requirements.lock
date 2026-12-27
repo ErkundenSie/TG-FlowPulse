@@ -512,9 +512,9 @@ json-repair==0.64.1 \
     --hash=sha256:1e1022f8d9b5a24433f7e28c2ee5c4ef42256e11ff0eef8abf7cad17fc8b9e0a \
     --hash=sha256:7640f80e70c15862ad262cabe91d20afc3248f3187a9811b8c8d0fddd2d62f19
     # via tg-flowpulse (pyproject.toml)
-kurigram==2.2.26 \
-    --hash=sha256:83b64fd7ab37122d920b1e7c0e221b599d7c52dd5d0d24c79956f01273020c49 \
-    --hash=sha256:f53cee6119a579b74620f45b5f83d543cd3bd510a8a6a1b4b3852e21603241e9
+kurigram==2.2.27 \
+    --hash=sha256:75aee16496f104c553e3d742c825ea860943ddad180343da95b0273a60a0a90c \
+    --hash=sha256:f7338a8cce4885b2108a9b20daaf7bf75bea17d6da2fd13f1018fd4adb85b19c
     # via tg-flowpulse (pyproject.toml)
 openai==3.36.1 \
     --hash=sha256:4c15b6765fe1792c5ad753556f44c7f82c2920c5e9e40219c0fca97369e923d3 \

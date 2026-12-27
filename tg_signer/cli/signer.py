@@ -6,7 +6,8 @@ from typing import Optional
 import click
 from click import Context, HelpFormatter
 
-from tg_signer.core import UserSigner, get_proxy
+from tg_signer.core import ChatFolderError, UserSigner, get_event_loop, get_proxy
+from tg_signer.sign_record_store import SignRecordStore
 
 
 class AliasedGroup(click.Group):
@@ -221,17 +222,29 @@ def logout(obj):
     type=int,
     help="获取最近N个对话, 请确保想要签到的对话在最近N个对话内",
 )
+@click.option(
+    "--from-folder",
+    "folder",
+    default=None,
+    type=str,
+    help="从指定的 Telegram 普通 Folder（ID 或名称）加载手动添加的对话",
+)
 @click.pass_obj
-def run(obj, task_names, num_of_dialogs):
+def run(obj, task_names, num_of_dialogs, folder):
     if len(task_names) < 1:
         raise click.UsageError("At least one task name is required")
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    coros = []
-    for task_name in task_names:
-        signer = get_signer(task_name, obj, loop=loop)
-        coros.append(signer.run(num_of_dialogs))
-    loop.run_until_complete(asyncio.gather(*coros))
+    loop = get_event_loop()
+
+    async def _run_tasks():
+        signers = [get_signer(task_name, obj, loop=loop) for task_name in task_names]
+        await asyncio.gather(
+            *(signer.run(num_of_dialogs, folder=folder) for signer in signers)
+        )
+
+    try:
+        loop.run_until_complete(_run_tasks())
+    except ChatFolderError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @tg_signer.command(help="运行一次签到任务，即使该签到任务今日已执行过")
@@ -245,10 +258,20 @@ def run(obj, task_names, num_of_dialogs):
     type=int,
     help="获取最近N个对话, 请确保想要签到的对话在最近N个对话内",
 )
+@click.option(
+    "--from-folder",
+    "folder",
+    default=None,
+    type=str,
+    help="从指定的 Telegram 普通 Folder（ID 或名称）加载手动添加的对话",
+)
 @click.pass_obj
-def run_once(obj, task_name, num_of_dialogs):
+def run_once(obj, task_name, num_of_dialogs, folder):
     signer = get_signer(task_name, obj)
-    signer.app_run(signer.run_once(num_of_dialogs))
+    try:
+        signer.app_run(signer.run_once(num_of_dialogs, folder=folder))
+    except ChatFolderError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @tg_signer.command(help='发送一次文本消息, 请确保当前会话已经"见过"该`chat_id`')
@@ -438,18 +461,32 @@ def list_schedule_messages(obj, chat_id):
     type=int,
     help="获取最近N个对话, 请确保想要签到的对话在最近N个对话内",
 )
+@click.option(
+    "--from-folder",
+    "folder",
+    default=None,
+    type=str,
+    help="从指定的 Telegram 普通 Folder（ID 或名称）加载手动添加的对话",
+)
 @click.pass_obj
-def multi_run(obj, accounts, task_name, num_of_dialogs):
+def multi_run(obj, accounts, task_name, num_of_dialogs, folder):
     logger = logging.getLogger("tg-flowpulse")
     logger.info(f"开始使用一套配置({task_name})同时运行多个账号..")
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    coros = []
-    for account in accounts:
-        obj["account"] = account
-        signer = get_signer(task_name, obj, loop=loop)
-        coros.append(signer.run(num_of_dialogs))
-    loop.run_until_complete(asyncio.gather(*coros))
+    loop = get_event_loop()
+
+    async def _run_tasks():
+        signers = [
+            get_signer(task_name, {**obj, "account": account}, loop=loop)
+            for account in accounts
+        ]
+        await asyncio.gather(
+            *(signer.run(num_of_dialogs, folder=folder) for signer in signers)
+        )
+
+    try:
+        loop.run_until_complete(_run_tasks())
+    except ChatFolderError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @tg_signer.command(name="llm-config", help="配置大模型API")
@@ -494,3 +531,44 @@ def webgui(
     if auth_code:
         os.environ[AUTH_CODE_ENV] = auth_code
     main(host=host, port=port, storage_secret=storage_secret)
+
+
+@tg_signer.command(name="list-folders", help="列出当前账号的 Telegram 对话 Folder")
+@click.pass_obj
+def list_folders(obj):
+    signer = get_signer(None, obj)
+    try:
+        signer.app_run(signer.list_folders())
+    except ChatFolderError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@tg_signer.command(name="list-sign-records", help="查看 SQLite 中的签到记录")
+@click.option("--task-name", default=None, help="按任务名称筛选")
+@click.option("--user-id", default=None, help="按用户 ID 筛选")
+@click.option("--limit", default=20, show_default=True, type=int, help="最多显示条数")
+@click.pass_obj
+def list_sign_records(obj, task_name, user_id, limit):
+    store = SignRecordStore(obj["workdir"])
+    records = store.list_recent_records(limit=limit, task_name=task_name, user_id=user_id)
+    if not records:
+        click.echo("暂无 SQLite 签到记录。")
+        return
+    for r in records:
+        click.echo(f"{r.sign_date}  {r.signed_at}  task={r.task_name}  user={r.user_id}  account={r.account or '-'}  source={r.source}")
+
+
+@tg_signer.command(name="migrate-sign-records", help="将旧版 sign_record.json 迁移到 SQLite")
+@click.option("--user-id", "legacy_user_id", default=None, help="旧版无 user_id 目录时指定用户 ID")
+@click.option("--remove-files", is_flag=True, default=False, help="迁移成功后删除旧 JSON 文件")
+@click.pass_obj
+def migrate_sign_records(obj, legacy_user_id, remove_files):
+    store = SignRecordStore(obj["workdir"])
+    summary = store.migrate_all_json_records(
+        legacy_user_id=legacy_user_id,
+        remove_files=remove_files,
+        account=obj.get("account"),
+    )
+    click.echo(
+        f"迁移完成：文件 {summary.migrated_files} 个，记录 {summary.migrated_records} 条，删除旧文件 {summary.removed_files} 个，跳过 {len(summary.skipped_files)} 个。"
+    )

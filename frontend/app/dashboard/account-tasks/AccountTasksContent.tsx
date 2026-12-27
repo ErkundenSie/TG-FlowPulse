@@ -9,6 +9,8 @@ import {
   runSignTask,
   getSignTaskHistory,
   getAccountChats,
+  getAccountFolders,
+  AccountFolder,
   searchAccountChats,
   createSignTask,
   updateSignTask,
@@ -512,6 +514,9 @@ export default function AccountTasksContent({
     useState<CreateTargetMode>("single_task");
   const [loading, setLoading] = useState(false);
   const [refreshingChats, setRefreshingChats] = useState(false);
+  const [accountFolders, setAccountFolders] = useState<AccountFolder[]>([]);
+  const [foldersLoading, setFoldersLoading] = useState(false);
+  const [selectedFolderId, setSelectedFolderId] = useState<string>("");
   const [historyTaskName, setHistoryTaskName] = useState<string | null>(null);
   const [historyLogs, setHistoryLogs] = useState<SignTaskHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -1299,6 +1304,120 @@ export default function AccountTasksContent({
 
   const handleRefreshChats = async () => {
     await loadChats(true);
+  };
+
+  const handleLoadFolders = async () => {
+    if (!token || !accountName || foldersLoading) return;
+    setFoldersLoading(true);
+    try {
+      const list = await getAccountFolders(token, accountName);
+      setAccountFolders(list);
+      const firstManual = list.find((f) => !f.dynamic && f.chats.length > 0);
+      setSelectedFolderId(firstManual ? String(firstManual.id) : "");
+      if (list.length === 0) {
+        addToast(
+          isZh ? "该账号未找到 Telegram 分组（Folder）" : "No Telegram folders found",
+          "info",
+        );
+      }
+    } catch (err: any) {
+      addToast(
+        err?.message || (isZh ? "加载 Telegram 分组失败" : "Failed to load Telegram folders"),
+        "error",
+      );
+    } finally {
+      setFoldersLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setAccountFolders([]);
+    setSelectedFolderId("");
+  }, [accountName]);
+
+  const handleImportFolderChats = () => {
+    const folder = accountFolders.find((f) => String(f.id) === selectedFolderId);
+    if (!folder) return;
+    if (folder.dynamic) {
+      addToast(
+        isZh
+          ? `分组「${folder.name}」包含动态规则，仅支持手动添加对话的普通分组`
+          : `Folder "${folder.name}" uses dynamic rules; only manual folders are supported`,
+        "error",
+      );
+      return;
+    }
+    if (!folder.chats.length) {
+      addToast(
+        isZh ? `分组「${folder.name}」中没有可导入的对话` : `Folder "${folder.name}" has no chats`,
+        "info",
+      );
+      return;
+    }
+    if (showCreateDialog) {
+      const existing = new Set(selectedCreateChats.map((c) => c.id));
+      const newlyAdded = folder.chats.filter((c) => !existing.has(c.id));
+      if (newlyAdded.length === 0) {
+        addToast(
+          isZh
+            ? `分组「${folder.name}」中的所有会话已在目标列表中`
+            : `All chats from folder "${folder.name}" are already selected`,
+          "info",
+        );
+        return;
+      }
+      setSelectedCreateChats((prev) => {
+        const prevIds = new Set(prev.map((c) => c.id));
+        return [...prev, ...folder.chats.filter((c) => !prevIds.has(c.id))];
+      });
+      setNewTask((prev) => ({
+        ...prev,
+        chat_id: 0,
+        chat_id_manual: "",
+        chat_name: "",
+      }));
+      addToast(
+        isZh
+          ? `已从分组「${folder.name}」新增导入 ${newlyAdded.length} 个会话`
+          : `Imported ${newlyAdded.length} new chats from folder "${folder.name}"`,
+        "success",
+      );
+      return;
+    }
+    const existingIds = new Set(editTask.target_chats.map((c) => c.chat_id));
+    const newlyAdded = folder.chats.filter((c) => !existingIds.has(c.id));
+    if (newlyAdded.length === 0) {
+      addToast(
+        isZh
+          ? `分组「${folder.name}」中的所有会话已在目标列表中`
+          : `All chats from folder "${folder.name}" are already selected`,
+        "info",
+      );
+      return;
+    }
+    setEditTask((prev) => {
+      const prevIds = new Set(prev.target_chats.map((c) => c.chat_id));
+      const nextTargets = [
+        ...prev.target_chats,
+        ...folder.chats
+          .filter((c) => !prevIds.has(c.id))
+          .map((c) => chatInfoToSignTaskChat(c)),
+      ];
+      const firstTarget = nextTargets[0];
+      return {
+        ...prev,
+        target_chats: nextTargets,
+        chat_id: firstTarget?.chat_id || prev.chat_id,
+        chat_id_manual: firstTarget ? String(firstTarget.chat_id) : prev.chat_id_manual,
+        chat_name: firstTarget?.name || prev.chat_name,
+      };
+    });
+    addToast(
+      isZh
+        ? `已从分组「${folder.name}」新增导入 ${newlyAdded.length} 个会话`
+        : `Imported ${newlyAdded.length} new chats from folder "${folder.name}"`,
+      "success",
+    );
   };
 
   const refreshChats = async () => {
@@ -3069,52 +3188,96 @@ export default function AccountTasksContent({
                               </div>
                             )}
                             {(action.action === 4 || action.action === 6) && (
-                              <select
-                                className="!mb-0 !h-10 !py-0 !text-xs !w-full max-w-full"
-                                value={action.action === 4 ? "click" : "send"}
-                                onChange={(e) => {
-                                  const nextActionId =
-                                    e.target.value === "click" ? 4 : 6;
-                                  updateCurrentDialogAction(
-                                    index,
-                                    (currentAction) => ({
-                                      ...currentAction,
-                                      action: nextActionId,
-                                    }),
-                                  );
-                                }}
-                              >
-                                <option value="send">
-                                  {aiVisionSendModeLabel}
-                                </option>
-                                <option value="click">
-                                  {aiVisionClickModeLabel}
-                                </option>
-                              </select>
+                              <div className="space-y-2">
+                                <select
+                                  className="!mb-0 !h-10 !py-0 !text-xs !w-full max-w-full"
+                                  value={action.action === 4 ? "click" : "send"}
+                                  onChange={(e) => {
+                                    const nextActionId =
+                                      e.target.value === "click" ? 4 : 6;
+                                    updateCurrentDialogAction(
+                                      index,
+                                      (currentAction) => ({
+                                        ...currentAction,
+                                        action: nextActionId,
+                                      }),
+                                    );
+                                  }}
+                                >
+                                  <option value="send">
+                                    {aiVisionSendModeLabel}
+                                  </option>
+                                  <option value="click">
+                                    {aiVisionClickModeLabel}
+                                  </option>
+                                </select>
+                                <input
+                                  type="text"
+                                  className="!mb-0 !h-9 !text-xs !w-full"
+                                  value={(action as any).prompt || ""}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    updateCurrentDialogAction(
+                                      index,
+                                      (currentAction) => ({
+                                        ...currentAction,
+                                        prompt: val || undefined,
+                                      }),
+                                    );
+                                  }}
+                                  placeholder={
+                                    isZh
+                                      ? "自定义 AI 提示词（可选，留空使用默认提示词）"
+                                      : "Custom AI prompt (optional, leave empty for default)"
+                                  }
+                                />
+                              </div>
                             )}
                             {(action.action === 5 || action.action === 7) && (
-                              <select
-                                className="!mb-0 !h-10 !py-0 !text-xs !w-full max-w-full"
-                                value={action.action === 7 ? "click" : "send"}
-                                onChange={(e) => {
-                                  const nextActionId =
-                                    e.target.value === "click" ? 7 : 5;
-                                  updateCurrentDialogAction(
-                                    index,
-                                    (currentAction) => ({
-                                      ...currentAction,
-                                      action: nextActionId,
-                                    }),
-                                  );
-                                }}
-                              >
-                                <option value="send">
-                                  {aiCalcSendModeLabel}
-                                </option>
-                                <option value="click">
-                                  {aiCalcClickModeLabel}
-                                </option>
-                              </select>
+                              <div className="space-y-2">
+                                <select
+                                  className="!mb-0 !h-10 !py-0 !text-xs !w-full max-w-full"
+                                  value={action.action === 7 ? "click" : "send"}
+                                  onChange={(e) => {
+                                    const nextActionId =
+                                      e.target.value === "click" ? 7 : 5;
+                                    updateCurrentDialogAction(
+                                      index,
+                                      (currentAction) => ({
+                                        ...currentAction,
+                                        action: nextActionId,
+                                      }),
+                                    );
+                                  }}
+                                >
+                                  <option value="send">
+                                    {aiCalcSendModeLabel}
+                                  </option>
+                                  <option value="click">
+                                    {aiCalcClickModeLabel}
+                                  </option>
+                                </select>
+                                <input
+                                  type="text"
+                                  className="!mb-0 !h-9 !text-xs !w-full"
+                                  value={(action as any).prompt || ""}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    updateCurrentDialogAction(
+                                      index,
+                                      (currentAction) => ({
+                                        ...currentAction,
+                                        prompt: val || undefined,
+                                      }),
+                                    );
+                                  }}
+                                  placeholder={
+                                    isZh
+                                      ? "自定义计算题提示词（可选，留空使用默认提示词）"
+                                      : "Custom math prompt (optional, leave empty for default)"
+                                  }
+                                />
+                              </div>
                             )}
                             {action.action === 8 && (
                               <div className="rounded-lg border border-white/10 bg-white/[0.035] p-3 space-y-3">
@@ -3891,6 +4054,60 @@ export default function AccountTasksContent({
                   )}
 
                   <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={handleLoadFolders}
+                        disabled={foldersLoading}
+                        className="btn-secondary !h-8 !px-3 !text-xs shrink-0"
+                      >
+                        {foldersLoading
+                          ? isZh
+                            ? "加载分组中..."
+                            : "Loading folders..."
+                          : isZh
+                            ? "加载 TG 分组 (Folder)"
+                            : "Load TG Folders"}
+                      </button>
+                      {accountFolders.length > 0 && (
+                        <>
+                          <select
+                            className="!mb-0 !h-8 !py-0 !text-xs flex-1 min-w-[160px]"
+                            value={selectedFolderId}
+                            onChange={(e) => setSelectedFolderId(e.target.value)}
+                          >
+                            <option value="">
+                              {isZh ? "选择要导入的分组..." : "Select folder to import..."}
+                            </option>
+                            {accountFolders.map((folder) => (
+                              <option
+                                key={folder.id}
+                                value={String(folder.id)}
+                                disabled={folder.dynamic}
+                              >
+                                {folder.name} (
+                                {folder.dynamic
+                                  ? isZh
+                                    ? `动态规则: ${folder.dynamic_rules.join("、")}`
+                                    : "Dynamic"
+                                  : isZh
+                                    ? `${folder.chat_count} 个对话`
+                                    : `${folder.chat_count} chats`}
+                                )
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={handleImportFolderChats}
+                            disabled={!selectedFolderId}
+                            className="btn-gradient !h-8 !min-h-0 !px-3 !text-xs shrink-0 disabled:opacity-40"
+                          >
+                            {isZh ? "批量导入会话" : "Import Chats"}
+                          </button>
+                        </>
+                      )}
+                    </div>
                     <ChatPickerField
                       label={t("search_chat")}
                       searchValue={chatSearch}

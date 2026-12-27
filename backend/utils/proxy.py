@@ -22,17 +22,21 @@ def normalize_proxy_url(raw: str) -> str:
     return f"socks5://{value}"
 
 
+_PROXY_DEFAULT_PORTS = {"socks4": 1080, "socks5": 1080, "http": 8080}
+
+
 def build_proxy_dict(raw: str) -> Optional[dict]:
     value = normalize_proxy_url(raw)
     if not value:
         return None
     parsed = urlparse(value)
-    if not (parsed.scheme and parsed.hostname and parsed.port):
+    port = parsed.port or _PROXY_DEFAULT_PORTS.get((parsed.scheme or "").lower())
+    if not (parsed.scheme and parsed.hostname and port):
         return None
     proxy = {
         "scheme": parsed.scheme,
         "hostname": parsed.hostname,
-        "port": parsed.port,
+        "port": port,
     }
     if parsed.username:
         proxy["username"] = parsed.username
